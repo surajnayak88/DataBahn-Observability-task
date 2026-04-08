@@ -125,17 +125,25 @@ signoz:
     # Generated via: openssl rand -hex 32
     SIGNOZ_TOKENIZER_JWT_SECRET: "8bece547a22e84b6f54627dd46a6a5e4c1033b7dc305d0facd97dfa2a49d4d62"
 
-  # Expose via APISIX ingress — single hostname for UI/query
+  # Expose via internet-facing ALB (AWS Load Balancer Controller)
   service:
     type: ClusterIP
     port: 8080
 
   ingress:
     enabled: true
-    className: "apisix"
+    className: "alb"
     annotations:
-      # APISIX passes Host header; no TLS termination for devo
-      kubernetes.io/ingress.class: "apisix"
+      alb.ingress.kubernetes.io/load-balancer-name: "eks-signoz-alb"
+      alb.ingress.kubernetes.io/scheme: "internet-facing"
+      alb.ingress.kubernetes.io/target-type: "ip"
+      alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS": 443}]'
+      alb.ingress.kubernetes.io/ssl-policy: "ELBSecurityPolicy-TLS13-1-2-2021-06"
+      alb.ingress.kubernetes.io/certificate-arn: "arn:aws:acm:ap-south-1:378985750288:certificate/802bcf1a-c8b1-4154-b4fd-f85fcbf96282"
+      alb.ingress.kubernetes.io/target-group-attributes: "deregistration_delay.timeout_seconds=65"
+      alb.ingress.kubernetes.io/healthcheck-path: "/api/v1/health"
+      alb.ingress.kubernetes.io/healthcheck-port: "8080"
+      alb.ingress.kubernetes.io/ssl-redirect: "443"
     hosts:
       - host: signoz.locus-api-devo.com
         paths:
