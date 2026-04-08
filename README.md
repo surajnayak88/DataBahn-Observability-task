@@ -165,6 +165,9 @@ helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm
 cd k8s/signoz && ./deploy.sh install
 kubectl apply -f ingress-alb.yaml
 
+# k8s cluster metrics (pod phase, deployments, HPA, daemonsets, statefulsets)
+cd k8s/k8s-infra && ./deploy.sh install
+
 # OTel Demo (optional load source)
 cd k8s/otel-demo && ./deploy.sh install
 ```
@@ -178,3 +181,5 @@ cd k8s/otel-demo && ./deploy.sh install
 **Single SigNoz replica.** SQLite is single-writer. Two replicas with separate PVCs causes auth split-brain — half of login attempts fail. Keep `replicaCount: 1` until upstream adds shared state support.
 
 **OTel Collector `health_check` extension.** The liveness probe targets `:13133`. Without explicitly binding `health_check` to `0.0.0.0:13133`, the probe kills the container on every startup.
+
+**k8s-infra on large clusters.** `k8sclusterreceiver` on a 50+ node cluster generates high metric volume. Only `clusterMetrics` preset is enabled — kubelet, hostmetrics, and log collection are disabled to keep load manageable. The SigNoz OTel Collector limit is set to 2Gi to absorb the ingest. At 15k+ spans/s or very large clusters, consider increasing further.
