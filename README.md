@@ -1,4 +1,4 @@
-# Locus Devo — Observability Stack
+# Signoz — Observability Stack
 
 Self-hosted SigNoz on EKS with a single ingestion endpoint for traces, metrics, and logs. The OpenTelemetry Demo (22 microservices) runs as a load source.
 
