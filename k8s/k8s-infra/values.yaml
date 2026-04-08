@@ -1,0 +1,54 @@
+# ============================================================
+# SigNoz k8s-infra — Locus Devo (EKS ap-south-1)
+#
+# Deploys two collectors:
+#   otelAgent      (DaemonSet)  — node metrics, kubelet stats, container logs
+#   otelDeployment (Deployment) — cluster state via k8sclusterreceiver
+#
+# Both forward to the SigNoz NLB at port 4317 (gRPC, insecure).
+# ============================================================
+
+clusterName: "locus-aws-devo"
+
+otelCollectorEndpoint: "k8s-signoz-signozot-e3374b3a7c-7fde39611bc8e8e2.elb.ap-south-1.amazonaws.com:4317"
+otelInsecure: true
+
+global:
+  clusterName: "locus-aws-devo"
+  deploymentEnvironment: "devo"
+  cloud: "aws"
+
+presets:
+  # Collect k8s cluster-level state metrics (deployments, pods, daemonsets, etc.)
+  clusterMetrics:
+    enabled: true
+  # Disabled — kubelet metrics are available from Groundcover; avoid duplicate load
+  kubeletMetrics:
+    enabled: false
+  # Disabled — host metrics available from Groundcover
+  hostMetrics:
+    enabled: false
+  # Collect k8s events as logs
+  k8sEvents:
+    enabled: false
+  # Disabled — log collection is memory-heavy on large clusters
+  logsCollection:
+    enabled: false
+
+otelAgent:
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
+otelDeployment:
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "1Gi"

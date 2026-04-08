@@ -167,10 +167,10 @@ otelCollector:
   resources:
     requests:
       cpu: "200m"
-      memory: "256Mi"
+      memory: "512Mi"
     limits:
       cpu: "1"
-      memory: "1Gi"
+      memory: "2Gi"
 
   # Expose via AWS NLB — gives one stable external IP/hostname
   # for ALL telemetry senders (gRPC + HTTP on the same endpoint)
