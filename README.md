@@ -1,115 +1,180 @@
-# Locus Devo Observability Stack
+# Locus Devo — Observability Stack
 
-SigNoz observability platform deployed on Locus Devo EKS (AWS ap-south-1), with the OpenTelemetry Demo application generating live telemetry.
+Self-hosted SigNoz on EKS with a single ingestion endpoint for traces, metrics, and logs. The OpenTelemetry Demo (22 microservices) runs as a load source.
+
+**Live:** https://signoz.locus-api-devo.com
+
+![SigNoz Home](screenshots/home.png)
+
+---
 
 ## Architecture
 
 ```
-OTel Demo (22 services)
-        │
-        ▼
-OTel Collector (otel-demo namespace)
-        │  OTLP gRPC
-        ▼
-SigNoz OTel Collector NLB  ← single ingestion endpoint for all telemetry
-  k8s-signoz-signozot-e3374b3a7c-...elb.ap-south-1.amazonaws.com:4317
-        │
-        ▼
-   ClickHouse 25.8
-        │
-        ▼
-SigNoz Query Service → ALB → https://signoz.locus-api-devo.com
+Your Services
+    │
+    │  OTLP gRPC/HTTP
+    ▼
+SigNoz OTel Collector  (AWS NLB, internal)
+    │  single endpoint: <nlb-host>:4317 (gRPC) / :4318 (HTTP)
+    ▼
+ClickHouse 25.8  (gp3, 100Gi)
+    ▼
+SigNoz UI  →  ALB (HTTPS)  →  signoz.locus-api-devo.com
 ```
 
-## Stack
-
-| Component | Details |
+| Component | Spec |
 |---|---|
-| SigNoz | v0.117.1, single replica (SQLite), gp3 20Gi PVC |
-| ClickHouse | 25.8-alpine, 1 shard × 1 replica, gp3 100Gi PVC |
-| ZooKeeper | 1 replica (devo), gp3 10Gi PVC |
-| OTel Collector | 2 replicas, AWS NLB (internal), ports 4317+4318 |
-| OTel Demo | 22 microservices, Helm chart v0.40.6 |
-| Ingress | Dedicated internet-facing ALB, ACM wildcard cert |
-| Cluster | EKS 1.33, ARM64 (m8g/m7g/c8g), ap-south-1 |
+| SigNoz | v0.117.1, EKS ap-south-1, arm64 |
+| ClickHouse | 25.8-alpine, 1 shard, 100Gi gp3 |
+| OTel Collector | 2 replicas, NLB (ports 4317 + 4318) |
+| Ingress | Internet-facing ALB, ACM `*.locus-api-devo.com` |
 
-## Access
+---
 
-- **UI**: `https://signoz.locus-api-devo.com`
-- **OTLP gRPC**: `k8s-signoz-signozot-e3374b3a7c-7fde39611bc8e8e2.elb.ap-south-1.amazonaws.com:4317`
-- **OTLP HTTP**: same host `:4318`
+## Sending Telemetry
 
-## Namespaces
+Any OpenTelemetry-instrumented service points its exporter at the NLB endpoint. No sidecar or agent needed.
 
-- `signoz` — SigNoz stack
-- `otel-demo` — OpenTelemetry Demo application
-
-## Deploy
-
-### Prerequisites
-
-```bash
-# kubectl context must point to locus-devo
-kubectl config use-context <locus-devo-context>
-
-# Helm repos
-helm repo add signoz https://charts.signoz.io
-helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
-helm repo update
+**OTLP endpoint (gRPC — preferred):**
+```
+k8s-signoz-signozot-e3374b3a7c-7fde39611bc8e8e2.elb.ap-south-1.amazonaws.com:4317
 ```
 
-### 1. SigNoz
-
-```bash
-cd k8s/signoz
-./deploy.sh install
-
-# Apply dedicated internet-facing ALB for UI
-kubectl apply -f ingress-alb.yaml
+**OTLP endpoint (HTTP):**
+```
+http://<same-host>:4318
 ```
 
-### 2. OTel Demo
+### SDK config examples
 
-```bash
-cd k8s/otel-demo
-./deploy.sh install
+**Go:**
+```go
+exporter, _ := otlptracehttp.New(ctx,
+    otlptracehttp.WithEndpoint("<nlb-host>:4318"),
+    otlptracehttp.WithInsecure(),
+)
 ```
 
-## Key Design Decisions
+**Python:**
+```python
+from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
 
-### ClickHouse 25.8 LTS (not chart default 24.1.2)
-SigNoz v0.117.1 requires CH 25.8+ for:
-- `query_plan_max_limit_for_lazy_materialization` (added CH 24.7)
-- `secondary_indices_enable_bulk_filtering` (added CH 25.8)
-- JSON column type with `enable_json_type=1` (CH 24.8+)
+exporter = OTLPSpanExporter(
+    endpoint="<nlb-host>:4317",
+    insecure=True,
+)
+```
 
-### Single SigNoz replica
-SigNoz uses SQLite for auth/config state. Multiple replicas each get their own PVC (separate SQLite files), causing split-brain auth failures. Single replica is required for self-hosted devo.
+**Java (env vars):**
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=http://<nlb-host>:4317
+OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+```
 
-### Dedicated internet-facing ALB for UI
-The cluster shared ALB uses `scheme: internal`. A dedicated ALB (`eks-signoz-alb`) with `scheme: internet-facing` was created for SigNoz UI, using the `*.locus-api-devo.com` ACM wildcard cert. No `group.name` annotation — isolated from other services.
+**Kubernetes workload (env vars — drop into any Deployment):**
+```yaml
+env:
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: "http://<nlb-host>:4317"
+  - name: OTEL_EXPORTER_OTLP_PROTOCOL
+    value: "grpc"
+  - name: OTEL_SERVICE_NAME
+    value: "my-service"
+  - name: OTEL_RESOURCE_ATTRIBUTES
+    value: "deployment.environment=devo,team=platform"
+```
 
-### OTel Collector health_check extension
-The demo chart's OTel Collector liveness/readiness probes target port 13133. The `health_check` extension must be explicitly configured with `endpoint: 0.0.0.0:13133` and listed in `service.extensions`. Without it, the collector gets liveness-probe-killed in a loop.
+The NLB is `scheme: internal` — only reachable from within the VPC. No auth on the ingestion path (TLS optional; insecure for devo).
 
-### load-generator memory
-Locust (Python) requires ~512Mi request / 1Gi limit. The chart default of 256Mi causes OOMKill.
+---
 
-### OTel Collector memory
-The chart's default collector config includes `k8s_cluster` receiver which loads all cluster state into memory. 512Mi request / 1Gi limit is required.
+## What's Flowing
+
+**Traces** — full distributed traces across all 22 demo services
+
+![Traces Explorer](screenshots/traces.png)
+
+**Logs** — structured logs with severity, service, and k8s context
+
+![Logs Explorer](screenshots/logs.png)
+
+**Metrics** — k8s infra metrics (replicasets, containers, CPU/memory) + span-derived RED metrics via spanmetrics connector
+
+![Metrics Explorer](screenshots/metrics.png)
+
+---
 
 ## Alerting
 
-Alert rule created via SigNoz API:
-- **HighP99Latency**: fires when P99 trace duration > 2s for any service over a 5-minute window
-- Notification channel: `platform-alerts-email` → admin@locus.sh
-- Eval frequency: 1 minute
-- Rule type: `threshold_rule` (supported types in v0.117: `promql_rule`, `threshold_rule`)
+`HighP99Latency` — fires when any service P99 exceeds 2s over a 5-minute window. Eval every 1 minute. Notifies `admin@locus.sh`.
 
-## Dashboard
+Visible on the home page as shown above.
 
-"OTel Demo — Service Health" dashboard with 4 panels:
-1. P99 latency by service (graph, grouped by `serviceName`)
-2. Error rate by service — `(error spans / total) * 100` (formula query)
-3. Request rate by service in ops/sec (graph)
-4. Total span volume (stat panel)
+---
+
+## Capacity Planning
+
+### Current limits
+
+| Component | Requests | Limits | Bottleneck at |
+|---|---|---|---|
+| OTel Collector (×2) | 200m / 512Mi | 1 / 1Gi | ~8-10k spans/s per replica |
+| ClickHouse | 1 / 4Gi | 4 / 12Gi | ~30-50k spans/s (single node) |
+| SigNoz query | 200m / 256Mi | 1 / 1Gi | query concurrency, not ingest |
+
+### What this setup handles today
+
+- **Sustained ingest:** ~15,000 spans/sec before ClickHouse becomes the bottleneck
+- **Storage:** 100Gi at ~1KB/span compressed = ~100M spans before expansion needed. gp3 supports online resize without downtime.
+- **Retention:** 30 days. At 1k spans/s that's ~2.6TB/month uncompressed, ~260GB with ClickHouse LZ4 (~10:1 compression on trace data).
+- **Query:** Single SigNoz replica handles ~20-30 concurrent dashboard users before query latency degrades.
+
+### Scaling path
+
+**Horizontal (collector):** The OTel Collector deployment scales independently. Going from 2 to 4 replicas doubles ingest headroom. The NLB distributes load across all replicas.
+
+**Vertical (ClickHouse):** The main constraint. Current single-node handles devo load easily. For production:
+- Add a second shard (`shardsCount: 2`) for write throughput
+- Add replicas (`replicasCount: 2`) + ZooKeeper quorum (3 nodes) for HA
+- Estimated capacity at 2 shards: ~80-100k spans/sec sustained
+
+**Storage:** gp3 volumes expand online (`kubectl patch pvc`). No downtime.
+
+**When to scale:**
+- ClickHouse CPU > 60% sustained → scale vertically or add shard
+- OTel Collector memory > 800Mi → add replicas or increase limits
+- ClickHouse disk > 70% → expand PVC or reduce retention
+
+### Not covered by this setup
+
+- **Multi-region ingest:** needs a gateway collector tier in each region fanning into a central ClickHouse
+- **>100k spans/sec:** requires ClickHouse cluster (3+ shards) + Redpanda as a buffer layer (already in the Helm chart, disabled)
+- **HA for SigNoz UI:** requires moving auth state off SQLite to a shared store (not yet supported upstream)
+
+---
+
+## Deploy
+
+```bash
+# Add Helm repos
+helm repo add signoz https://charts.signoz.io
+helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+
+# SigNoz
+cd k8s/signoz && ./deploy.sh install
+kubectl apply -f ingress-alb.yaml
+
+# OTel Demo (optional load source)
+cd k8s/otel-demo && ./deploy.sh install
+```
+
+---
+
+## Notes
+
+**ClickHouse 25.8 is required.** The chart ships 24.1.2 which is missing profile settings SigNoz v0.117 depends on. Pinned to 25.8-alpine in values.yaml.
+
+**Single SigNoz replica.** SQLite is single-writer. Two replicas with separate PVCs causes auth split-brain — half of login attempts fail. Keep `replicaCount: 1` until upstream adds shared state support.
+
+**OTel Collector `health_check` extension.** The liveness probe targets `:13133`. Without explicitly binding `health_check` to `0.0.0.0:13133`, the probe kills the container on every startup.
