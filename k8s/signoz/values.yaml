@@ -1,0 +1,251 @@
+# ============================================================
+# SigNoz Production-Grade Helm Values — Locus Devo (EKS ap-south-1)
+#
+# Architecture:
+#   - OTel Collector  → AWS NLB (single IP/hostname for ALL telemetry ingestion)
+#   - SigNoz UI/API   → APISIX ingress (single hostname for search/query)
+#   - ClickHouse      → gp3 EBS (expandable, CSI-based)
+#   - ZooKeeper       → 1 replica (devo); bump to 3 for prod HA
+#
+# Tested on: EKS 1.33, arm64-majority cluster (m8g/m7g/c8g), ap-south-1
+# ============================================================
+
+global:
+  storageClass: "gp3"        # ebs.csi.aws.com — expandable, CSI-managed
+  cloud: "aws"
+  clusterName: "locus-devo"
+  clusterDomain: cluster.local
+
+# ── ClickHouse ─────────────────────────────────────────────
+clickhouse:
+  enabled: true
+  cluster: cluster
+
+  # Password — override via --set or a Sealed Secret in prod
+  password: "SigNozDev2025!"
+
+  # 1 shard × 1 replica for devo.
+  # Scale to shards:2 / replicas:2 when data volume grows.
+  shardsCount: 1
+  replicasCount: 1
+
+  image:
+    registry: docker.io
+    repository: clickhouse/clickhouse-server
+    # Chart default (24.1.2) is incompatible with signoz v0.117.1:
+    #   - query_plan_max_limit_for_lazy_materialization → added in CH 24.7 (profile setting moved/removed)
+    #   - secondary_indices_enable_bulk_filtering       → added in CH 25.8
+    #   - JSON column type (ADD COLUMN resource JSON)   → requires enable_json_type=1 (CH 24.8+)
+    # ClickHouse 25.8 LTS (Aug 2025) satisfies ALL of the above. Multi-arch (amd64 + arm64).
+    tag: "25.8-alpine"
+
+  resources:
+    requests:
+      cpu: "1"
+      memory: "4Gi"
+    limits:
+      cpu: "4"
+      memory: "12Gi"
+
+  persistence:
+    enabled: true
+    storageClass: "gp3"
+    size: "100Gi"    # Start conservatively; gp3 supports online expansion
+    accessModes:
+      - ReadWriteOnce
+
+  # ClickHouse tuning for observability workloads
+  # Note: allow_nullable_key and allow_experimental_object_type are NOT valid
+  # profile settings in ClickHouse 24.1 — they live in merge_tree config, not users.xml
+  profiles:
+    default/max_memory_usage: "10737418240"          # 10 GiB
+    default/max_bytes_before_external_group_by: "5368709120"
+    default/joined_subquery_requires_alias: "0"
+
+  # Data retention: 30 days hot, configurable
+  retention:
+    traces: 30
+    metrics: 30
+    logs: 30
+
+  # ZooKeeper — 1 replica for devo (set to 3 for HA in prod)
+  zookeeper:
+    enabled: true
+    replicaCount: 1
+    resources:
+      requests:
+        cpu: "100m"
+        memory: "512Mi"
+      limits:
+        cpu: "500m"
+        memory: "1Gi"
+    persistence:
+      enabled: true
+      storageClass: "gp3"
+      size: "10Gi"
+
+  # ClickHouse service — internal only (never expose externally)
+  service:
+    type: ClusterIP
+
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: clickhouse
+
+# ── SigNoz (Query Service + Frontend bundled) ──────────────
+signoz:
+  # SQLite is single-writer — 2 replicas with separate PVCs causes split-brain auth failures
+  replicaCount: 1
+
+  resources:
+    requests:
+      cpu: "200m"
+      memory: "256Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+
+  persistence:
+    enabled: true
+    storageClass: "gp3"
+    # Min 20Gi required: gp3 SC has 10000 IOPS → ratio limit is 500 IOPS/GiB → 10000/500 = 20 GiB min
+    size: "20Gi"
+
+  env:
+    signoz_telemetrystore_provider: clickhouse
+    signoz_emailing_enabled: false
+    signoz_prometheus_active__query__tracker_enabled: false
+    signoz_alertmanager_provider: signoz
+    signoz_alertmanager_signoz_external__url: "http://signoz.locus-api-devo.com"
+    # JWT secret — required for OpAMP agent registration and session security
+    # Generated via: openssl rand -hex 32
+    SIGNOZ_TOKENIZER_JWT_SECRET: "8bece547a22e84b6f54627dd46a6a5e4c1033b7dc305d0facd97dfa2a49d4d62"
+
+  # Expose via APISIX ingress — single hostname for UI/query
+  service:
+    type: ClusterIP
+    port: 8080
+
+  ingress:
+    enabled: true
+    className: "apisix"
+    annotations:
+      # APISIX passes Host header; no TLS termination for devo
+      kubernetes.io/ingress.class: "apisix"
+    hosts:
+      - host: signoz.locus-api-devo.com
+        paths:
+          - path: /
+            pathType: Prefix
+            port: 8080
+    tls: []
+
+  # Pod disruption budget: keep at least 1 replica during rollouts
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: signoz
+
+# ── OTel Collector (telemetry ingestion plane) ─────────────
+# This is THE single ingestion point for all telemetry:
+#   gRPC  → <NLB-IP>:4317  (OTLP, preferred — lower overhead)
+#   HTTP  → <NLB-IP>:4318  (OTLP/HTTP, for services that need it)
+otelCollector:
+  replicaCount: 2
+
+  resources:
+    requests:
+      cpu: "200m"
+      memory: "256Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+
+  # Expose via AWS NLB — gives one stable external IP/hostname
+  # for ALL telemetry senders (gRPC + HTTP on the same endpoint)
+  service:
+    type: LoadBalancer
+    annotations:
+      # Use the newer AWS Load Balancer Controller NLB type
+      service.beta.kubernetes.io/aws-load-balancer-type: "external"
+      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: "ip"
+      service.beta.kubernetes.io/aws-load-balancer-scheme: "internal"
+      service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+      # Preserve client IPs through NLB
+      service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: "preserve_client_ip.enabled=true"
+      # Health check on the OTel collector metrics port
+      service.beta.kubernetes.io/aws-load-balancer-healthcheck-port: "13133"
+      service.beta.kubernetes.io/aws-load-balancer-healthcheck-path: "/"
+      service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: "HTTP"
+    # Restrict ingestion to VPC CIDR — adjust for your VPC
+    loadBalancerSourceRanges:
+      - "10.0.0.0/8"
+
+  ports:
+    otlp:
+      enabled: true
+      containerPort: 4317
+      servicePort: 4317
+      protocol: TCP
+    otlp-http:
+      enabled: true
+      containerPort: 4318
+      servicePort: 4318
+      protocol: TCP
+    # Internal metrics scrape port (not exposed externally)
+    metrics:
+      enabled: true
+      containerPort: 8888
+      servicePort: 8888
+      protocol: TCP
+    # Health check port
+    health-check:
+      enabled: true
+      containerPort: 13133
+      servicePort: 13133
+      protocol: TCP
+
+  podAnnotations:
+    signoz.io/scrape: "true"
+    signoz.io/port: "8888"
+
+  # PDB: keep ingestion alive during cluster rolling updates
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/component: otel-collector
+
+# ── Schema migrator ────────────────────────────────────────
+telemetryStoreMigrator:
+  enabled: true
+  timeout: "15m"
+
+# ── OTel Gateway (optional aggregation layer) ─────────────
+# Disabled for devo. Enable if you need a fan-in gateway
+# before the main collector (e.g. multi-region setups).
+signoz-otel-gateway:
+  enabled: false
+
+# ── Redpanda (streaming, optional) ────────────────────────
+# Disabled. Enable only if ingestion rate exceeds direct
+# ClickHouse write throughput (~50k spans/s).
+redpanda:
+  enabled: false

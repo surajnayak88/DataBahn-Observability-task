@@ -1,0 +1,35 @@
+# Dedicated internet-facing ALB for SigNoz UI
+# Isolated from the cluster shared ALB (which is internal-only)
+# Uses ACM wildcard cert: *.locus-api-devo.com
+#
+# Apply after helm install:
+#   kubectl apply -f k8s/signoz/ingress-alb.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: signoz
+  namespace: signoz
+  annotations:
+    alb.ingress.kubernetes.io/load-balancer-name: "eks-signoz-alb"
+    alb.ingress.kubernetes.io/scheme: "internet-facing"
+    alb.ingress.kubernetes.io/target-type: "ip"
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-policy: "ELBSecurityPolicy-TLS13-1-2-2021-06"
+    alb.ingress.kubernetes.io/certificate-arn: "arn:aws:acm:ap-south-1:378985750288:certificate/802bcf1a-c8b1-4154-b4fd-f85fcbf96282"
+    alb.ingress.kubernetes.io/target-group-attributes: "deregistration_delay.timeout_seconds=65"
+    alb.ingress.kubernetes.io/healthcheck-path: "/api/v1/health"
+    alb.ingress.kubernetes.io/healthcheck-port: "8080"
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+spec:
+  ingressClassName: alb
+  rules:
+    - host: signoz.locus-api-devo.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: signoz
+                port:
+                  number: 8080
